@@ -1,0 +1,20 @@
+name: ciphr-quic
+version: 0.0.1
+
+description: |
+  QUIC and HTTP/3 with Extended CONNECT in pure Crystal.
+
+authors:
+  - Dr.Nitrovic
+
+dependencies:
+  ciphr:
+    github: minor-mn/ciphr
+    version: ">= 0.3.4"
+  ciphr-tls:
+    github: minor-mn/ciphr-tls
+    version: ">= 0.2.0"
+
+crystal: ">= 1.10.0"
+
+license: MIT
