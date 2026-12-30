@@ -23,8 +23,8 @@ module Ciphr::QUIC
 
     # The bytes that the peer may send before they are read: per stream, and in
     # all.
-    STREAM_WINDOW     = 1_u64 << 20
-    CONNECTION_WINDOW = 4_u64 << 20
+    STREAM_WINDOW     =  4_u64 << 20
+    CONNECTION_WINDOW = 16_u64 << 20
 
     # The streams that the peer may have open at a time.
     MAX_STREAMS_BIDI = 100_u64

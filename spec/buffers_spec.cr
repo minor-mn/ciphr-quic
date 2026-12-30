@@ -99,6 +99,23 @@ describe Ciphr::QUIC::SendBuffer do
     end
     received.should eq(data)
   end
+
+  it "compacts a large buffer only once the acknowledged part is as large as the rest" do
+    buffer = QUIC::SendBuffer.new
+    buffer.write(Bytes.new(1_000_000, 3_u8))
+    buffer.next(200_000)[1].size.should eq(200_000)
+    before = buffer.@data
+    buffer.acknowledge(0_u64, 200_000)
+    # 200 KB < 800 KB remaining: no copy yet
+    buffer.@data.should be(before)
+    buffer.next(800_000)[1].size.should eq(800_000)
+    buffer.acknowledge(200_000_u64, 400_000)
+    # 600 KB >= 400 KB remaining: compacted
+    buffer.@data.should_not be(before)
+    buffer.buffered.should eq(400_000)
+    buffer.acknowledge(600_000_u64, 400_000)
+    buffer.acknowledged?.should be_true
+  end
 end
 
 describe Ciphr::QUIC::ReceiveBuffer do

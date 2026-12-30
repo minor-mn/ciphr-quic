@@ -147,7 +147,7 @@ module Ciphr::QUIC
       rest = @data.to_slice + @skipped
       # Not for each acknowledgment: that copies the rest each time.
       skipped = @data.size - rest.size
-      return unless rest.empty? || skipped >= 64 * 1024
+      return unless rest.empty? || (skipped >= 64 * 1024 && skipped >= rest.size)
       data = IO::Memory.new(Math.max(rest.size, 64))
       data.write(rest)
       @data = data
