@@ -4,7 +4,7 @@ QUIC and HTTP/3 in pure Crystal, on top of [ciphr](https://github.com/minor-mn/c
 and [ciphr-tls](https://github.com/minor-mn/ciphr-tls). It has what a tunnel over
 HTTP/3 needs, like SSH3, and not more.
 
-- QUIC version 1 (RFC 9000, 9001, 9002) with NewReno, for clients and servers
+- QUIC version 1 (RFC 9000, 9001, 9002) with CUBIC (RFC 9438), for clients and servers
 - HTTP/3 (RFC 9114) with CONNECT and a protocol (RFC 9220)
 - QPACK (RFC 9204) without the dynamic table
 

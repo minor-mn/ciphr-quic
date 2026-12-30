@@ -1,5 +1,6 @@
 require "random/secure"
 require "ciphr-tls/quic"
+require "./congestion"
 require "./frame"
 require "./packet"
 require "./parameters"
@@ -13,7 +14,7 @@ module Ciphr::QUIC
   # `Client` and `Server` for connections over UDP.
   #
   # There is no 0-RTT, no Retry, and no migration to another path. The
-  # congestion control is NewReno (RFC 9002).
+  # congestion control is CUBIC (RFC 9438).
   class Connection
     # The size of the datagrams that are sent, which every path of QUIC takes.
     MAX_DATAGRAM = 1200
@@ -23,7 +24,7 @@ module Ciphr::QUIC
 
     # The bytes that the peer may send before they are read: per stream, and in
     # all.
-    STREAM_WINDOW     =  4_u64 << 20
+    STREAM_WINDOW     = 4_u64 << 20
     CONNECTION_WINDOW = 16_u64 << 20
 
     # The streams that the peer may have open at a time.
@@ -40,11 +41,9 @@ module Ciphr::QUIC
     private PACKET_THRESHOLD = 3
     private GRANULARITY      = 1.millisecond
     private INITIAL_RTT      = 333.milliseconds
-    private INITIAL_WINDOW   = 10 * MAX_DATAGRAM
     # After so many times without an answer in a row, a client may have lost
     # its address.
-    private STALLED        = 3
-    private MINIMUM_WINDOW = 2 * MAX_DATAGRAM
+    private STALLED = 3
 
     # Packets that wait for their keys
     private MAX_UNDECRYPTED = 16
@@ -151,10 +150,8 @@ module Ciphr::QUIC
     @rtt_known = false
     @pto_count = 0
     @loss_timer : Time::Span = NEVER
-    @window = INITIAL_WINDOW
-    @threshold = Int32::MAX
+    @congestion = Congestion.new(MAX_DATAGRAM)
     @in_flight = 0
-    @recovery_start = Time::Span.zero - 1.second
 
     @idle_deadline : Time::Span = NEVER
     @keepalive_deadline : Time::Span = NEVER
@@ -341,8 +338,7 @@ module Ciphr::QUIC
       @minimum_rtt = Time::Span.zero
       @rtt_known = false
       @pto_count = 0
-      @window = INITIAL_WINDOW
-      @threshold = Int32::MAX
+      @congestion.reset
     end
 
     # Sets a block to call once when the connection has ended.
@@ -1003,14 +999,14 @@ module Ciphr::QUIC
         update_rtt(now - sent.time, ack.delay, space)
       end
 
+      # A window that is not used does not grow (RFC 9002, section 7.8).
+      used = @in_flight * 2 >= @congestion.window
       newly.each do |_, packet|
         packet.ranges.each { |range| range_acknowledged(space, range) }
         next unless packet.ack_eliciting
         @in_flight -= packet.size
         space.ack_eliciting_in_flight -= 1
-        # RFC 9002, section 7.3
-        next if packet.time <= @recovery_start
-        @window += @window < @threshold ? packet.size : Math.max(MAX_DATAGRAM * packet.size // @window, 1)
+        @congestion.acknowledged(packet.size, packet.time, now, @smoothed_rtt, used)
       end
       detect_losses(space, now)
       @pto_count = 0
@@ -1073,12 +1069,7 @@ module Ciphr::QUIC
         space.ack_eliciting_in_flight -= 1
         latest = Math.max(latest, packet.time)
       end
-      # RFC 9002, section 7.3.2
-      if latest > @recovery_start
-        @recovery_start = now
-        @threshold = Math.max(@window // 2, MINIMUM_WINDOW)
-        @window = @threshold
-      end
+      @congestion.lost(latest, now) if latest > Time::Span.zero
     end
 
     # Puts what a packet had back to what is to be sent.
@@ -1329,7 +1320,7 @@ module Ciphr::QUIC
       frames = [] of Frame::Any
       eliciting = false
       # Packets that do not elicit acknowledgments are not held back.
-      allowed = space.probes > 0 || @in_flight + MAX_DATAGRAM <= @window
+      allowed = space.probes > 0 || @in_flight + MAX_DATAGRAM <= @congestion.window
 
       wanted = space.ack_now? || (space.unacknowledged > 0 && allowed && pending?(space))
       if wanted && space.largest_received >= 0
