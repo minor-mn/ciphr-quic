@@ -247,12 +247,14 @@ describe Ciphr::QUIC::Connection do
   it "holds back a sender whose data is not read" do
     next unless Ciphr::AES128GCM.supported?
     client, server, network = pair
+    chunks = (QUIC::Connection::STREAM_WINDOW + QUIC::Stream::SEND_BUFFER).to_i // 100_000 + 20
+    total = chunks * 100_000
     within(30.seconds) do
       client.wait
       stream = client.open_stream
       written = 0
       spawn do
-        40.times do
+        chunks.times do
           stream.write(Bytes.new(100_000))
           written += 100_000
         end
@@ -262,8 +264,9 @@ describe Ciphr::QUIC::Connection do
       accepted = server.accept_stream
       sleep 300.milliseconds
       # The window of the stream, and what waits to be sent
+      written.should be < total
       (written <= QUIC::Connection::STREAM_WINDOW + QUIC::Stream::SEND_BUFFER + 100_000).should be_true
-      accepted.getb_to_end.size.should eq(4_000_000)
+      accepted.getb_to_end.size.should eq(total)
     end
     client.close
     network.close

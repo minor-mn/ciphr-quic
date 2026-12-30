@@ -36,7 +36,7 @@ module Ciphr::QUIC
   class Stream < IO
     # The most bytes that wait to be sent or acknowledged before `#write`
     # waits.
-    SEND_BUFFER = 256 * 1024
+    SEND_BUFFER = 4 * 1024 * 1024
 
     getter id : UInt64
 

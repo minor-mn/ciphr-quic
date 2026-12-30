@@ -2,6 +2,27 @@ require "socket"
 require "./connection"
 
 module Ciphr::QUIC
+  # Asks the system for room in *socket* for bursts of a fast connection,
+  # up to what it allows.
+  #
+  # :nodoc:
+  def self.enlarge(socket : UDPSocket) : Nil
+    {2 * 1024 * 1024, 1024 * 1024, 512 * 1024}.each do |size|
+      begin
+        socket.recv_buffer_size = size if socket.recv_buffer_size < size
+        break
+      rescue IO::Error
+      end
+    end
+    {2 * 1024 * 1024, 1024 * 1024, 512 * 1024}.each do |size|
+      begin
+        socket.send_buffer_size = size if socket.send_buffer_size < size
+        break
+      rescue IO::Error
+      end
+    end
+  end
+
   # Opens a connection to a server over UDP.
   module Client
     # Connects to *host* at *port* and waits for the end of the handshake.
@@ -48,6 +69,7 @@ module Ciphr::QUIC
       private def open : UDPSocket
         socket = UDPSocket.new(@address.family)
         begin
+          QUIC.enlarge(socket)
           socket.connect(@address)
         rescue error
           socket.close
@@ -56,12 +78,13 @@ module Ciphr::QUIC
         socket
       end
 
-      # Returns whether the socket has taken the datagram.
+      # Returns whether the socket is still usable after sending *datagram*.
       def send(datagram : Bytes) : Bool
         @socket.send(datagram)
         true
-      rescue IO::Error
-        false
+      rescue error : IO::Error
+        # A full buffer drops the packet, without a new socket.
+        error.os_error.in?(Errno::ENOBUFS, Errno::EAGAIN)
       end
 
       def close : Nil
@@ -151,6 +174,7 @@ module Ciphr::QUIC
     def initialize(@socket : UDPSocket, @protocols : Array(String), @max_connections : Int32 = 256,
                    &@identity : -> {Array(Bytes), P256::PrivateKey})
       raise Error.new("HTTP/3 needs a CPU with AES", TransportError::InternalError) unless AES128GCM.supported?
+      QUIC.enlarge(@socket)
       spawn(name: "ciphr-quic-server") { receive }
     end
 

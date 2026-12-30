@@ -121,6 +121,16 @@ describe Ciphr::QUIC::Server do
     socket.close
     within(15.seconds) { expect_raises(IO::Error) { QUIC::Client.connect("127.0.0.1", port, ["echo"], ROOTS) } }
   end
+
+  it "asks the system for larger UDP socket buffers" do
+    next unless Ciphr::AES128GCM.supported?
+    socket = UDPSocket.new
+    socket.bind("127.0.0.1", 0)
+    server = QUIC::Server.new(socket, ["echo"]) { {[CERTIFICATE], KEY} }
+    socket.recv_buffer_size.should be >= 512 * 1024
+    socket.send_buffer_size.should be >= 512 * 1024
+    server.close
+  end
 end
 
 describe Ciphr::QUIC::HTTP3 do
