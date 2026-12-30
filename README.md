@@ -8,8 +8,10 @@ HTTP/3 needs, like SSH3, and not more.
 - HTTP/3 (RFC 9114) with CONNECT and a protocol (RFC 9220)
 - QPACK (RFC 9204) without the dynamic table
 
-Not supported: 0-RTT, Retry, migration to another path, pushes and priorities of
-HTTP/3. The CPU must have AES.
+A connection goes on when the address of the client changes, as from one network to
+another.
+
+Not supported: 0-RTT, Retry, pushes and priorities of HTTP/3. The CPU must have AES.
 
 ## Installation
 

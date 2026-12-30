@@ -1,5 +1,5 @@
 name: ciphr-quic
-version: 0.0.1
+version: 0.0.2
 
 description: |
   QUIC and HTTP/3 with Extended CONNECT in pure Crystal.

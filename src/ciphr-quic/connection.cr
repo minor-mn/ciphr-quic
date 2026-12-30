@@ -41,7 +41,10 @@ module Ciphr::QUIC
     private GRANULARITY      = 1.millisecond
     private INITIAL_RTT      = 333.milliseconds
     private INITIAL_WINDOW   = 10 * MAX_DATAGRAM
-    private MINIMUM_WINDOW   = 2 * MAX_DATAGRAM
+    # After so many times without an answer in a row, a client may have lost
+    # its address.
+    private STALLED        = 3
+    private MINIMUM_WINDOW = 2 * MAX_DATAGRAM
 
     # Packets that wait for their keys
     private MAX_UNDECRYPTED = 16
@@ -160,6 +163,11 @@ module Ciphr::QUIC
     @sent_since_receive = false
     @ping = false
 
+    # Only for a server: what the peer has to send back from an address that
+    # is new, and until when (RFC 9000, section 8.2).
+    @path_challenge = Bytes.empty
+    @path_deadline : Time::Span = NEVER
+
     # Streams
     @streams = {} of UInt64 => Stream
     @sendable = Deque(UInt64).new
@@ -212,7 +220,6 @@ module Ciphr::QUIC
       local = parameters(source)
       local.original_destination_connection_id = original_destination
       local.has_original_destination_connection_id = true
-      local.disable_active_migration = true
       tls = TLS::QUICHandshake.server(chain, key, protocols, local.encode)
       new(false, tls, local, source, client_id, original_destination, sender)
     end
@@ -241,6 +248,101 @@ module Ciphr::QUIC
       @validated = @client
       @peer_ids[0_u64] = @destination_id
       @on_close = -> { }
+      @on_path = ->(_valid : Bool) { }
+      @on_stall = -> { }
+    end
+
+    # Sets a block to call when the peer has answered from its new address, or
+    # has not: then the address before is the one to send to again.
+    #
+    # :nodoc:
+    def on_path(&@on_path : Bool ->) : Nil
+    end
+
+    # Sets a block to call when a client gets no answers any more, which may
+    # be because its own address has changed.
+    #
+    # :nodoc:
+    def on_stall(&@on_stall : ->) : Nil
+    end
+
+    # Whether the handshake is complete and the connection is open.
+    #
+    # :nodoc:
+    def established? : Bool
+      synchronize { @handshake_complete && !@closed }
+    end
+
+    # Whether a client may go on from another address.
+    #
+    # :nodoc:
+    def migrates? : Bool
+      synchronize { @client && @handshake_complete && !@closed && !@peer.disable_active_migration? }
+    end
+
+    # For a server: the peer sends from a new address, from which *received*
+    # bytes have arrived. Until it answers from there, it gets no more than
+    # three times of what it sends. With *reset*, the way there is another
+    # one, of which nothing is known.
+    #
+    # :nodoc:
+    def validate_path(received : Int32, reset : Bool) : Nil
+      synchronize do
+        return if @closed || @client
+        now = clock
+        @path_challenge = Random::Secure.random_bytes(8)
+        @frames.reject!(&.is_a?(Frame::PathChallenge))
+        @frames.unshift(Frame::PathChallenge.new(@path_challenge))
+        @validated = false
+        @received_bytes = received.to_i64
+        @sent_bytes = 0_i64
+        reset_recovery if reset
+        @path_deadline = now + Math.max(probe_timeout, INITIAL_RTT * 2) * 3
+        flush(now)
+      end
+    end
+
+    # For a server: the peer sends from the address again that it has
+    # answered from before.
+    #
+    # :nodoc:
+    def trust_path : Nil
+      synchronize do
+        return if @closed || @client
+        @path_challenge = Bytes.empty
+        @path_deadline = NEVER
+        @frames.reject!(&.is_a?(Frame::PathChallenge))
+        @validated = true
+        flush(clock)
+      end
+    end
+
+    # For a client: it sends from a new socket now. With *reset*, the way to
+    # the server is another one, of which nothing is known.
+    #
+    # :nodoc:
+    def path_renewed(reset : Bool) : Nil
+      synchronize do
+        return if @closed
+        reset_recovery if reset
+        @pto_count = 0
+        # So that the server learns the address at once
+        @ping = true
+        flush(clock)
+      end
+    end
+
+    # What is known about the way to the peer: the times of answers, and how
+    # much it takes (RFC 9000, section 9.4).
+    private def reset_recovery : Nil
+      @latest_rtt = Time::Span.zero
+      @smoothed_rtt = INITIAL_RTT
+      @rtt_variance = INITIAL_RTT / 2
+      @minimum_rtt = Time::Span.zero
+      @rtt_known = false
+      @pto_count = 0
+      @window = INITIAL_WINDOW
+      @threshold = Int32::MAX
     end
 
     # Sets a block to call once when the connection has ended.
@@ -709,8 +811,15 @@ module Ciphr::QUIC
 
     private def process(frame : Frame::Any, space : Space, now : Time::Span) : Nil
       case frame
-      in Frame::Padding, Frame::Ping, Frame::DataBlocked, Frame::StreamDataBlocked, Frame::StreamsBlocked,
-         Frame::PathResponse
+      in Frame::Padding, Frame::Ping, Frame::DataBlocked, Frame::StreamDataBlocked, Frame::StreamsBlocked
+      in Frame::PathResponse
+        # Only who gets what is sent to the new address can know it.
+        if !@path_challenge.empty? && frame.data == @path_challenge
+          @path_challenge = Bytes.empty
+          @path_deadline = NEVER
+          @validated = true
+          @on_path.call(true)
+        end
       in Frame::Ack
         acknowledged(space, frame, now)
       in Frame::Crypto
@@ -984,7 +1093,10 @@ module Ciphr::QUIC
         end
       end
       packet.frames.each do |frame|
-        @frames << frame unless frame.is_a?(Frame::PathResponse) || frame.is_a?(Frame::Ping)
+        next if frame.is_a?(Frame::PathResponse) || frame.is_a?(Frame::Ping)
+        # Not for an address that the peer has left meanwhile
+        next if frame.is_a?(Frame::PathChallenge) && frame.data != @path_challenge
+        @frames << frame
       end
     end
 
@@ -1035,6 +1147,7 @@ module Ciphr::QUIC
       end
 
       @pto_count += 1
+      @on_stall.call if @client && @handshake_complete && @pto_count >= STALLED
       spaces = @spaces.select { |candidate| candidate.ack_eliciting_in_flight > 0 && candidate.write_keys }
       if spaces.empty?
         # The client, which the server may be waiting for
@@ -1075,6 +1188,14 @@ module Ciphr::QUIC
       if now >= @handshake_deadline && !@handshake_complete
         return shut_down(Error.new("the handshake takes too long", TransportError::NoError), tell: false)
       end
+      if now >= @path_deadline
+        # Nobody answers there: the address before is still good.
+        @path_challenge = Bytes.empty
+        @path_deadline = NEVER
+        @frames.reject!(&.is_a?(Frame::PathChallenge))
+        @validated = true
+        @on_path.call(false)
+      end
       loss_timeout(now) if now >= @loss_timer
       space = @spaces[2]
       if now >= space.ack_deadline
@@ -1090,7 +1211,7 @@ module Ciphr::QUIC
     private def set_timers(now : Time::Span) : Nil
       set_loss_timer(now)
       deadline = Math.min(Math.min(@loss_timer, @spaces[2].ack_deadline), Math.min(@idle_deadline, @keepalive_deadline))
-      deadline = Math.min(deadline, @handshake_deadline)
+      deadline = Math.min(Math.min(deadline, @handshake_deadline), @path_deadline)
       earlier = deadline < @deadline
       @deadline = deadline
       return unless earlier
@@ -1136,7 +1257,13 @@ module Ciphr::QUIC
 
       # A datagram with an Initial packet is as large as every path takes
       # (RFC 9000, section 14.1).
-      if built.any? { |space, _, sent| space.type.initial? && (@client || sent.ack_eliciting) } && used < MAX_DATAGRAM && room >= MAX_DATAGRAM
+      # So is one that asks or tells whether a path takes them (section
+      # 8.2.1).
+      full = built.any? do |space, _, sent|
+        (space.type.initial? && (@client || sent.ack_eliciting)) ||
+          sent.frames.any? { |frame| frame.is_a?(Frame::PathChallenge) || frame.is_a?(Frame::PathResponse) }
+      end
+      if full && used < MAX_DATAGRAM && room >= MAX_DATAGRAM
         space, payload, sent = built.last
         padded = Bytes.new(payload.size + MAX_DATAGRAM - used)
         payload.copy_to(padded)
