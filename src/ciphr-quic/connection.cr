@@ -211,7 +211,7 @@ module Ciphr::QUIC
     # A connection of a server, for a client whose first packet had the
     # connection IDs *client_id* as its source and *original_destination* as
     # its destination. *source* is the ID that the server has chosen.
-    def self.server(chain : Array(Bytes), key : P256::PrivateKey, protocols : Array(String),
+    def self.server(chain : Array(Bytes), key : TLS::PrivateKey, protocols : Array(String),
                     source : Bytes, client_id : Bytes, original_destination : Bytes,
                     &sender : Bytes -> Nil) : Connection
       local = parameters(source)

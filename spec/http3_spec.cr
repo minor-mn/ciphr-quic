@@ -3,12 +3,13 @@ require "./spec_helper"
 private alias QUIC = Ciphr::QUIC
 private alias HTTP3 = Ciphr::QUIC::HTTP3
 private alias TLS = Ciphr::TLS
+private alias DER = Ciphr::TLS::DER
 
 private KEY         = Ciphr::P256::PrivateKey.generate
 private CERTIFICATE = TLS::Certificate.self_signed(KEY, ["127.0.0.1"])
 private ROOTS       = TLS::TrustStore.new([TLS::Certificate.new(CERTIFICATE)])
 
-private def listen(protocols = [HTTP3::PROTOCOL], &identity : -> {Array(Bytes), Ciphr::P256::PrivateKey}) : {QUIC::Server, Int32}
+private def listen(protocols = [HTTP3::PROTOCOL], &identity : -> {Array(Bytes), K}) : {QUIC::Server, Int32} forall K
   socket = UDPSocket.new
   socket.bind("127.0.0.1", 0)
   {QUIC::Server.new(socket, protocols, &identity), socket.local_address.port}
@@ -16,6 +17,29 @@ end
 
 private def listen(protocols = [HTTP3::PROTOCOL]) : {QUIC::Server, Int32}
   listen(protocols) { {[CERTIFICATE], KEY} }
+end
+
+# A certificate for *key* on P-384 that `KEY` has signed, as `CERTIFICATE`.
+private def p384_certificate(key : Ciphr::P384::PrivateKey) : Bytes
+  oid = ->(hex : String) { DER.encode(DER::OID, hex.hexbytes) }
+  algorithm = DER.encode(DER::SEQUENCE, oid.call("2a8648ce3d040302"))
+  issuer = DER.encode(DER::SEQUENCE, DER.encode(0x31_u8, DER.encode(DER::SEQUENCE, oid.call("550403"), DER.encode(0x0c_u8, "127.0.0.1".to_slice))))
+  subject = DER.encode(DER::SEQUENCE, DER.encode(0x31_u8, DER.encode(DER::SEQUENCE, oid.call("550403"), DER.encode(0x0c_u8, "p384".to_slice))))
+  public_key = key.public_key
+  body = DER.encode(DER::SEQUENCE,
+    DER.encode(DER.constructed(0), DER.encode_integer(Bytes[2])),
+    DER.encode_integer(Bytes[2]),
+    algorithm,
+    issuer,
+    DER.encode(DER::SEQUENCE, DER.encode(DER::UTC_TIME, "240101000000Z".to_slice), DER.encode(DER::UTC_TIME, "491231235959Z".to_slice)),
+    subject,
+    DER.encode(DER::SEQUENCE,
+      DER.encode(DER::SEQUENCE, oid.call("2a8648ce3d0201"), oid.call("2b81040022")),
+      DER.encode(DER::BIT_STRING, Bytes[0, 4], public_key.x, public_key.y)),
+    DER.encode(DER.constructed(3), DER.encode(DER::SEQUENCE,
+      DER.encode(DER::SEQUENCE, oid.call("551d11"), DER.encode(DER::OCTET_STRING,
+        DER.encode(DER::SEQUENCE, DER.encode(DER.primitive(7), Bytes[127, 0, 0, 1])))))))
+  DER.encode(DER::SEQUENCE, body, algorithm, DER.encode(DER::BIT_STRING, Bytes[0], TLS::Signature.encode_ecdsa(KEY.sign(body))))
 end
 
 private def within(span = 10.seconds, &block : -> T) : T forall T
@@ -35,6 +59,37 @@ private def within(span = 10.seconds, &block : -> T) : T forall T
 end
 
 describe Ciphr::QUIC::Server do
+  it "has a certificate with a key on P-384" do
+    next unless Ciphr::AES128GCM.supported?
+    key = Ciphr::P384::PrivateKey.generate
+    certificate = p384_certificate(key)
+    server, port = listen(["echo"]) { {[certificate, CERTIFICATE], key} }
+    spawn do
+      stream = server.accept.accept_stream
+      IO.copy(stream, stream)
+      stream.close_write
+    rescue IO::Error
+    end
+    within do
+      client = QUIC::Client.connect("127.0.0.1", port, ["echo"], ROOTS)
+      client.peer_certificate.should eq(certificate)
+      TLS::Certificate.new(client.peer_certificate).public_key.should eq(key.public_key)
+      stream = client.open_stream
+      stream << "hello"
+      stream.close_write
+      stream.gets_to_end.should eq("hello")
+      client.close
+    end
+    server.close
+
+    # With another key than that of the certificate, no client gets in.
+    server, port = listen(["echo"]) { {[certificate, CERTIFICATE], Ciphr::P384::PrivateKey.generate} }
+    within do
+      expect_raises(QUIC::Error, "does not have the key of its certificate") { QUIC::Client.connect("127.0.0.1", port, ["echo"], ROOTS) }
+    end
+    server.close
+  end
+
   it "takes several clients on one socket" do
     next unless Ciphr::AES128GCM.supported?
     server, port = listen(["echo"])

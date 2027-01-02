@@ -169,10 +169,12 @@ module Ciphr::QUIC
     @closed = false
 
     # *identity* is called for each new client, and returns the certificates
-    # of the server as DER, its own first, and the key of that one. If it
-    # raises, the client gets no answer.
+    # of the server as DER, its own first, and the key of that one, P-256 or
+    # P-384. If it raises, the client gets no answer.
     def initialize(@socket : UDPSocket, @protocols : Array(String), @max_connections : Int32 = 256,
-                   &@identity : -> {Array(Bytes), P256::PrivateKey})
+                   &identity : -> {Array(Bytes), K}) forall K
+      # The key is P-256 or P-384: a block for one kind only is taken as well.
+      @identity = -> : {Array(Bytes), TLS::PrivateKey} { identity.call }
       raise Error.new("HTTP/3 needs a CPU with AES", TransportError::InternalError) unless AES128GCM.supported?
       QUIC.enlarge(@socket)
       spawn(name: "ciphr-quic-server") { receive }
